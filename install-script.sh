@@ -3,48 +3,43 @@ set -euo pipefail
 trap 'echo "FAILED at line $LINENO: $BASH_COMMAND" >&2' ERR
 
 # ─── Configuration ───
-BATMAN_DIR="/home/pi/BATMAN-Script"
+VANTRON_MESH_DIR="/home/pi/vantron-mesh"
 MCS_TEST_DIR="/home/pi/Recieve-Transfer-MCS-Test"
 DRONE_DIR="/home/pi/drone-public"
-SX_SDMAH_DIR="/home/pi/sx-sdmah"
 
 echo "========================================="
-echo "  Morse Micro Setup Script"
+echo "  Vantron VT-USB-AH-8108 Setup Script"
 echo "========================================="
 
 # ─── 1. Install system dependencies ───
 echo ""
 echo "[1/6] Installing system dependencies..."
 sudo apt update
-sudo apt install -y iperf3 batctl hostapd dnsmasq dhcpcd5 ca-certificates
+sudo apt install -y iperf3 batctl hostapd dnsmasq ca-certificates default-jdk
 
-# Install Liberica JDK 17 (OpenJDK 17 not available for armhf on Bullseye)
-if ! java -version 2>&1 | grep -q '"17'; then
-    echo "  Installing Liberica JDK 17 (direct .deb)..."
-    sudo update-ca-certificates
-    sudo wget --no-check-certificate -q https://download.bell-sw.com/java/17.0.17+11/bellsoft-jdk17.0.17+11-linux-arm32-vfp-hflt.deb -O /tmp/bellsoft-jdk17.deb
-    sudo apt install -y /tmp/bellsoft-jdk17.deb
-    rm -f /tmp/bellsoft-jdk17.deb
+# Verify JDK
+if java -version 2>&1 | grep -q '"17\|"21'; then
+    echo "  → JDK installed: $(java -version 2>&1 | head -1)"
 else
-    echo "  → JDK 17 already installed"
+    echo "  WARNING: JDK 17+ not detected, drone-server may not work"
 fi
 
 # ─── 2. Clone repositories ───
 echo ""
 echo "[2/6] Cloning repositories..."
 
-echo "  BATMAN-Script..."
-if [ -d "$BATMAN_DIR" ]; then
+echo "  vantron-mesh..."
+if [ -d "$VANTRON_MESH_DIR" ]; then
     echo "    → exists, pulling latest..."
-    git -C "$BATMAN_DIR" pull
+    git -C "$VANTRON_MESH_DIR" pull || true
 else
-    git clone https://github.com/Navigate-IO/BATMAN-Script.git "$BATMAN_DIR"
+    git clone https://github.com/Navigate-IO/vantron-mesh.git "$VANTRON_MESH_DIR"
 fi
 
 echo "  Recieve-Transfer-MCS-Test..."
 if [ -d "$MCS_TEST_DIR" ]; then
     echo "    → exists, pulling latest..."
-    git -C "$MCS_TEST_DIR" pull
+    git -C "$MCS_TEST_DIR" pull || true
 else
     git clone https://github.com/Navigate-IO/Recieve-Transfer-MCS-Test.git "$MCS_TEST_DIR"
 fi
@@ -52,7 +47,7 @@ fi
 echo "  drone-public..."
 if [ -d "$DRONE_DIR" ]; then
     echo "    → exists, pulling latest..."
-    git -C "$DRONE_DIR" pull
+    git -C "$DRONE_DIR" pull || true
 else
     git clone https://github.com/Navigate-IO/drone-public.git "$DRONE_DIR"
 fi
@@ -60,33 +55,14 @@ fi
 # ─── 3. Set up udev rules ───
 echo ""
 echo "[3/6] Setting up udev rules..."
-echo "  Morse (SDIO/mmc1) → wlan0, USB dongle (MediaTek) → wlan1"
-sudo tee /etc/udev/rules.d/70-wifi-names.rules > /dev/null <<UDEVEOF
-SUBSYSTEM=="net", ACTION=="add", DEVPATH=="*mmc1*", NAME="wlan0"
-SUBSYSTEM=="net", ACTION=="add", ATTRS{idVendor}=="0e8d", NAME="wlan1"
+echo "  Vantron Morse Micro (USB 325b) → wlan0, Onboard Broadcom → wlan1"
+sudo tee /etc/udev/rules.d/70-wifi-names.rules > /dev/null <<'UDEVEOF'
+# Vantron Morse Micro USB dongle → wlan0
+SUBSYSTEM=="net", ACTION=="add", ATTRS{idVendor}=="325b", NAME="wlan0"
+# Onboard Broadcom WiFi → wlan1
+SUBSYSTEM=="net", ACTION=="add", DRIVERS=="brcmfmac", NAME="wlan1"
 UDEVEOF
 sudo udevadm control --reload-rules
-
-# Tear down existing interfaces so udev can rename on reload
-echo "  Tearing down interfaces for udev rename..."
-sudo ip link set wlan0 down 2>/dev/null || true
-sudo ip link set wlan1 down 2>/dev/null || true
-sudo rmmod mt76x0u 2>/dev/null || true
-sudo rmmod mt76x0_common 2>/dev/null || true
-sudo rmmod mt76_usb 2>/dev/null || true
-sudo rmmod mt76 2>/dev/null || true
-sudo rmmod morse 2>/dev/null || true
-sudo rmmod dot11ah 2>/dev/null || true
-sleep 2
-
-# Retrigger udev so interfaces come back with correct names
-sudo udevadm trigger --action=add --subsystem-match=net
-sleep 3
-
-# Reload USB dongle driver (mt76 doesn't auto-reload after rmmod)
-echo "  Reloading USB dongle driver..."
-sudo modprobe mt76x0u
-sleep 5
 
 # ─── 4. Load Morse Micro driver ───
 echo ""
@@ -94,47 +70,45 @@ echo "========================================="
 echo "[4/6] Loading Morse Micro driver"
 echo "========================================="
 
-if [ ! -d "$SX_SDMAH_DIR" ]; then
-    echo "ERROR: $SX_SDMAH_DIR not found!"
-    exit 1
+# Load driver modules
+if ! lsmod | grep -q "^dot11ah "; then
+    echo "  Loading dot11ah..."
+    sudo modprobe dot11ah
 fi
 
-if [ ! -f "$SX_SDMAH_DIR/load_driver.sh" ]; then
-    echo "ERROR: $SX_SDMAH_DIR/load_driver.sh not found!"
-    exit 1
+if ! lsmod | grep -q "^morse "; then
+    echo "  Loading morse..."
+    sudo modprobe morse
 fi
 
-# Patch S1G AP config to use 1MHz (op_class=68, channel=37 = 920.5MHz)
-S1G_AP_CONF="$SX_SDMAH_DIR/conf/US/ap_halow_open.conf"
-if [ -f "$S1G_AP_CONF" ]; then
-    echo "  Patching S1G AP config to 1MHz (op_class=68, channel=37)..."
-    # Comment out existing op_class and channel lines
-    sudo sed -i 's/^op_class=/#op_class=/' "$S1G_AP_CONF"
-    sudo sed -i 's/^channel=/#channel=/' "$S1G_AP_CONF"
-    # Add 1MHz config at the end (before ieee80211 lines)
-    sudo sed -i '/^ieee80211h/i op_class=68\nchannel=37' "$S1G_AP_CONF"
-fi
-
-echo "Running load_driver.sh..."
-cd "$SX_SDMAH_DIR"
-sudo bash load_driver.sh
-
-echo "Waiting 20s for driver to stabilize..."
-sleep 20
+echo "  Waiting for driver to initialize..."
+sleep 5
 
 echo "  Verifying loaded modules..."
 lsmod | grep -E "morse|dot11ah" || echo "WARNING: Modules not showing in lsmod"
 
+# Ensure driver loads on boot
+sudo tee /etc/modules-load.d/morse.conf > /dev/null <<EOF
+dot11ah
+morse
+EOF
+
 # ─── 5. Verify interface naming ───
 echo ""
-echo "[5/6] Verifying interface naming..."
-echo "  wlan0: $(basename "$(readlink -f /sys/class/net/wlan0/device/driver)" 2>/dev/null || echo "not found")"
-echo "  wlan1: $(basename "$(readlink -f /sys/class/net/wlan1/device/driver)" 2>/dev/null || echo "not found")"
+echo "[5/6] Verifying interfaces..."
 
-# ─── 6. Configure RaspAP (AP on wlan1) ───
+# Check for Morse interface (may be wlan0 or wlan1 depending on whether udev has been triggered)
+if iw dev | grep -q "Interface"; then
+    echo "  Detected wireless interfaces:"
+    iw dev | grep -E "Interface|addr|type" | sed 's/^/    /'
+else
+    echo "  WARNING: No wireless interfaces detected"
+fi
+
+# ─── 6. Configure AP on wlan1 (onboard WiFi) ───
 echo ""
 echo "========================================="
-echo "[6/6] Configuring RaspAP (wlan1)"
+echo "[6/6] Configuring AP on wlan1 (onboard WiFi)"
 echo "========================================="
 
 sudo systemctl stop hostapd 2>/dev/null || true
@@ -189,7 +163,7 @@ Restart=on-failure
 RestartSec=3
 EOF
 
-# Watchdog service: monitors wlan1 and recovers from unplug/replug
+# Watchdog service: monitors wlan1 (onboard WiFi AP) and recovers
 sudo mkdir -p /opt/mcs-test
 sudo tee /opt/mcs-test/wlan1-watchdog.sh > /dev/null <<'WATCHDOG'
 #!/bin/bash
@@ -214,10 +188,9 @@ while true; do
             sleep 2
             systemctl restart hostapd 2>/dev/null
             systemctl restart dnsmasq 2>/dev/null
-            echo "[watchdog] wlan1 reappeared after unplug, restarted hostapd/dnsmasq"
+            echo "[watchdog] wlan1 reappeared, restarted hostapd/dnsmasq"
             LAST_STATE="recovered"
         else
-            # Ensure IP is always set even in steady state
             if ! ip addr show wlan1 | grep -q "192.168.40.20"; then
                 ip addr flush dev wlan1 2>/dev/null
                 ip addr add "$WLAN1_IP" dev wlan1 2>/dev/null
@@ -227,7 +200,7 @@ while true; do
         fi
     else
         if [ "$LAST_STATE" != "missing" ]; then
-            echo "[watchdog] wlan1 disappeared (dongle unplugged?), waiting for replug..."
+            echo "[watchdog] wlan1 disappeared, waiting..."
         fi
         LAST_STATE="missing"
     fi
@@ -266,10 +239,15 @@ echo ""
 echo "========================================="
 echo "  Install complete!"
 echo "========================================="
-echo "  hostapd: $(sudo systemctl is-active hostapd)"
-echo "  dnsmasq: $(sudo systemctl is-active dnsmasq)"
+echo "  hostapd:  $(sudo systemctl is-active hostapd)"
+echo "  dnsmasq:  $(sudo systemctl is-active dnsmasq)"
 echo "  watchdog: $(sudo systemctl is-active wlan1-watchdog)"
+echo "  driver:   $(lsmod | grep -c '^morse ' && echo loaded || echo not loaded)"
+echo "  JDK:      $(java -version 2>&1 | head -1)"
+echo ""
+echo "  wlan0 = Vantron Morse Micro (HaLow mesh)"
+echo "  wlan1 = Onboard Broadcom (AP: uas6)"
 echo ""
 echo "  NOTE: A reboot is recommended to ensure"
-echo "  interface naming is fully persistent."
+echo "  udev interface naming is fully persistent."
 echo "========================================="
