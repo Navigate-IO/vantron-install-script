@@ -3,7 +3,6 @@ set -euo pipefail
 trap 'echo "FAILED at line $LINENO: $BASH_COMMAND" >&2' ERR
 
 # ─── Configuration ───
-VANTRON_MESH_DIR="/home/pi/vantron-mesh"
 MCS_TEST_DIR="/home/pi/Recieve-Transfer-MCS-Test"
 DRONE_DIR="/home/pi/drone-public"
 
@@ -27,14 +26,6 @@ fi
 # ─── 2. Clone repositories ───
 echo ""
 echo "[2/6] Cloning repositories..."
-
-echo "  vantron-mesh..."
-if [ -d "$VANTRON_MESH_DIR" ]; then
-    echo "    → exists, pulling latest..."
-    git -C "$VANTRON_MESH_DIR" pull || true
-else
-    git clone https://github.com/Navigate-IO/vantron-mesh.git "$VANTRON_MESH_DIR"
-fi
 
 echo "  Recieve-Transfer-MCS-Test..."
 if [ -d "$MCS_TEST_DIR" ]; then
@@ -70,16 +61,24 @@ echo "========================================="
 echo "[4/6] Loading Morse Micro driver"
 echo "========================================="
 
-# Load driver modules
-if ! lsmod | grep -q "^dot11ah "; then
-    echo "  Loading dot11ah..."
-    sudo modprobe dot11ah
-fi
+# Tear down existing interfaces so udev can rename on reload
+echo "  Tearing down interfaces for udev rename..."
+sudo ip link set wlan0 down 2>/dev/null || true
+sudo ip link set wlan1 down 2>/dev/null || true
+sudo modprobe -r morse 2>/dev/null || true
+sudo modprobe -r dot11ah 2>/dev/null || true
+sleep 2
 
-if ! lsmod | grep -q "^morse "; then
-    echo "  Loading morse..."
-    sudo modprobe morse
-fi
+# Retrigger udev so interfaces come back with correct names
+sudo udevadm trigger --action=add --subsystem-match=net
+sleep 3
+
+# Load driver modules with country=US
+echo "  Loading dot11ah..."
+sudo modprobe dot11ah
+
+echo "  Loading morse with country=US..."
+sudo modprobe morse country=US
 
 echo "  Waiting for driver to initialize..."
 sleep 5
@@ -87,10 +86,15 @@ sleep 5
 echo "  Verifying loaded modules..."
 lsmod | grep -E "morse|dot11ah" || echo "WARNING: Modules not showing in lsmod"
 
-# Ensure driver loads on boot
+# Ensure driver loads on boot with country=US
 sudo tee /etc/modules-load.d/morse.conf > /dev/null <<EOF
 dot11ah
 morse
+EOF
+
+sudo mkdir -p /etc/modprobe.d
+sudo tee /etc/modprobe.d/morse.conf > /dev/null <<EOF
+options morse country=US
 EOF
 
 # ─── 5. Verify interface naming ───
