@@ -5,6 +5,7 @@ trap 'echo "FAILED at line $LINENO: $BASH_COMMAND" >&2' ERR
 # ─── Configuration ───
 MCS_TEST_DIR="/home/pi/Recieve-Transfer-MCS-Test"
 DRONE_DIR="/home/pi/drone-public"
+VANTRON_MESH_DIR="/home/pi/vantron-mesh"
 
 echo "========================================="
 echo "  Vantron VT-USB-AH-8108 Setup Script"
@@ -43,6 +44,14 @@ else
     git clone https://github.com/Navigate-IO/drone-public.git "$DRONE_DIR"
 fi
 
+echo "  vantron-mesh..."
+if [ -d "$VANTRON_MESH_DIR" ]; then
+    echo "    → exists, pulling latest..."
+    git -C "$VANTRON_MESH_DIR" pull || true
+else
+    git clone https://github.com/Navigate-IO/vantron-mesh.git "$VANTRON_MESH_DIR"
+fi
+
 # ─── 3. Set up udev rules ───
 echo ""
 echo "[3/6] Setting up udev rules..."
@@ -60,6 +69,11 @@ echo ""
 echo "========================================="
 echo "[4/6] Loading Morse Micro driver"
 echo "========================================="
+
+# The driver needs both files (Vantron quick start guide V1.2, section 5.1)
+for fw in mm8108b2-rl.bin bcf_mf15457.bin; do
+    [ -e "/lib/firmware/morse/$fw" ] || echo "  WARNING: /lib/firmware/morse/$fw is missing, wlan0 will not appear"
+done
 
 # Tear down existing interfaces so udev can rename on reload
 echo "  Tearing down interfaces for udev rename..."
